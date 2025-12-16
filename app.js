@@ -1,1 +1,1 @@
-console.log("これはハッシュ化されたjsファイルだよ");
+console.log("console確認用");

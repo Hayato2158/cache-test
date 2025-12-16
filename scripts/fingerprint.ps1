@@ -1,51 +1,63 @@
 ﻿param(
-  [string]$AppJs = "app.js",
-  [string]$IndexHtml = "index.html",
-  [string]$AssetsDir = "assets",
-  [string]$Placeholder = "__APP_JS__",
-  [int]$HashLen = 8,
-  [switch]$CleanupOld
+  [string]$SourceDir = "js",      # 元のJS（サイトルート基準）
+  [string]$AssetsDir = "assets",  # ハッシュJSの出力先（assets直下）
+  [int]$HashLen = 8
 )
 
 $ErrorActionPreference = "Stop"
-
-# scripts の親フォルダ = サイトルート
 $root = Split-Path -Parent $PSScriptRoot
 
-$srcJs   = Join-Path $root $AppJs
-$srcHtml = Join-Path $root $IndexHtml
-$assets  = Join-Path $root $AssetsDir
+$srcJs  = Join-Path $root $SourceDir
+$assets = Join-Path $root $AssetsDir
+$manifestPath = Join-Path $assets "manifest.json"
 
-if (!(Test-Path $srcJs))   { throw "見つかりません: $srcJs" }
-if (!(Test-Path $srcHtml)) { throw "見つかりません: $srcHtml" }
-if (!(Test-Path $assets))  { New-Item -ItemType Directory -Path $assets | Out-Null }
+if (!(Test-Path $srcJs))  { throw "見つかりません: $srcJs" }
+if (!(Test-Path $assets)) { New-Item -ItemType Directory -Path $assets | Out-Null }
 
-# 1) app.js のSHA256 → 先頭 HashLen 桁
-$hashFull = (Get-FileHash -Algorithm SHA256 -Path $srcJs).Hash.ToLower()
-$hash = $hashFull.Substring(0, $HashLen)
+# assets直下にある「古いハッシュJS」を事前に記録（例: 69c46db1.js）
+$hashedBefore = Get-ChildItem -Path $assets -File |
+  Where-Object { $_.Name -match '^[0-9a-f]{8,}\.js$' }
 
-# 2) 指紋付きファイル名
-$outName = "$hash.js"
-$outPath = Join-Path $assets $outName
-Copy-Item -Force $srcJs $outPath
-
-# 3) index.html 内のプレースホルダを置換
-$html = Get-Content -Raw -Encoding UTF8 $srcHtml
-
-if ($html -notmatch [regex]::Escape($Placeholder)) {
-  throw "index.html にプレースホルダ '$Placeholder' がありません。"
+# js/ 配下の「元JS」を全部列挙
+$sourceJsFiles = Get-ChildItem -Path $srcJs -File -Filter '*.js'
+if ($sourceJsFiles.Count -eq 0) {
+  throw "対象のJSが見つかりません: $srcJs"
 }
 
-$updated = $html -replace [regex]::Escape($Placeholder), $outName
-Set-Content -Path $srcHtml -Value $updated -Encoding UTF8
+# 今回生成したハッシュJS名を覚えておく（削除判定に使う）
+$generatedNames = @()
 
-# 4) 古い fingerprint JS を削除（任意）
-if ($CleanupOld) {
-  Get-ChildItem -Path $assets -Filter 'app.*.js' |
-    Where-Object { $_.Name -ne $outName } |
-    Remove-Item -Force
+foreach ($js in $sourceJsFiles) {
+  $hashFull = (Get-FileHash -Algorithm SHA256 -Path $js.FullName).Hash.ToLower()
+  $hash = $hashFull.Substring(0, $HashLen)
+
+  # ハッシュだけのファイル名にする（現状踏襲）
+  $outName = "$hash.js"
+  $outPath = Join-Path $assets $outName
+
+  Copy-Item -Force $js.FullName $outPath
+  $generatedNames += $outName
 }
+
+# 旧ハッシュJSを削除（今回作ったもの以外）
+foreach ($f in $hashedBefore) {
+  if ($generatedNames -notcontains $f.Name) {
+    Remove-Item -Force $f.FullName
+  }
+}
+
+# assets をスキャンして manifest.json を毎回自動生成
+# - 対象: assets/*.js
+# - 除外: manifest.json（jsじゃないので不要）、必要ならここに固定JSを追加（例: loader.js を assets に置いた場合など）
+$filesForManifest = Get-ChildItem -Path $assets -File -Filter "*.js" |
+  Where-Object { $_.Name -ne "loader.js" } |
+  Select-Object -ExpandProperty Name |
+  Sort-Object
+
+@{ files = $filesForManifest } | ConvertTo-Json -Depth 2 |
+  Set-Content -Path $manifestPath -Encoding UTF8
 
 Write-Host "OK"
-Write-Host ("Generated: {0}/{1}" -f $AssetsDir, $outName)
-Write-Host ("Updated:   {0} (src -> {1}/{2})" -f $IndexHtml, $AssetsDir, $outName)
+Write-Host ("Generated: {0} file(s) into {1}/" -f $generatedNames.Count, $AssetsDir)
+Write-Host ("Manifest:  {0}" -f $manifestPath)
+Write-Host "Cleaned:   old hashed js in assets/"
